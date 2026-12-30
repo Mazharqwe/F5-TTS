@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import random
+import string
+import unicodedata
 from collections import defaultdict
 from importlib.resources import files
 
@@ -18,7 +20,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 def seed_everything(seed=0):
     random.seed(seed)
-    os.environ["PYTHONHASHSEED"] = str(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed % 2**32)  # force uint32 range
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
@@ -71,7 +73,7 @@ def mask_from_frac_lengths(seq_len: int["b"], frac_lengths: float["b"]):
     max_start = seq_len - lengths
 
     rand = torch.rand_like(frac_lengths)
-    start = (max_start * rand).long().clamp(min=0)
+    start = ((max_start + 1) * rand).long().clamp(min=0)
     end = start + lengths
 
     return mask_from_start_end_indices(seq_len, start, end)
@@ -142,14 +144,13 @@ def get_tokenizer(dataset_name, tokenizer: str = "pinyin"):
     return vocab_char_map, vocab_size
 
 
-# convert char to pinyin
+# Map fullwidth Latin letters to the pretrained vocabulary while preserving fullwidth digits and punctuation.
+_PINYIN_TRANSLATION = str.maketrans({";": ",", "“": '"', "”": '"', "‘": "'", "’": "'"})
+_PINYIN_TRANSLATION.update({ord(c) + 0xFEE0: c for c in string.ascii_letters})
 
 
 def convert_char_to_pinyin(text_list, polyphone=True):
     final_text_list = []
-    custom_trans = str.maketrans(
-        {";": ",", "“": '"', "”": '"', "‘": "'", "’": "'"}
-    )  # add custom trans here, to address oov
 
     def is_chinese(c):
         return (
@@ -158,11 +159,17 @@ def convert_char_to_pinyin(text_list, polyphone=True):
 
     for text in text_list:
         char_list = []
-        text = text.translate(custom_trans)
+        text = text.translate(_PINYIN_TRANSLATION)
+        prev_char = ""
         for seg in rjieba.cut(text):
             seg_byte_len = len(bytes(seg, "UTF-8"))
             if seg_byte_len == len(seg):  # if pure alphabets and symbols
-                if char_list and seg_byte_len > 1 and char_list[-1] not in " :'\"":
+                if (
+                    seg_byte_len > 1
+                    and seg[0].isalnum()
+                    and prev_char.isalpha()
+                    and not unicodedata.name(prev_char, "").startswith("LATIN ")
+                ):
                     char_list.append(" ")
                 char_list.extend(seg)
             elif polyphone and seg_byte_len == 3 * len(seg):  # if pure east asian characters
@@ -180,6 +187,12 @@ def convert_char_to_pinyin(text_list, polyphone=True):
                         char_list.extend(lazy_pinyin(c, style=Style.TONE3, tone_sandhi=True))
                     else:
                         char_list.append(c)
+
+            # A combining mark can form a separate segment. Keep its base character for the spacing check.
+            for c in reversed(seg):
+                if not unicodedata.category(c).startswith("M"):
+                    prev_char = c
+                    break
         final_text_list.append(char_list)
 
     return final_text_list
